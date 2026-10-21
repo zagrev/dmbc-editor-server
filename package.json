@@ -1,0 +1,33 @@
+{
+  "name": "dmbc-editor-server",
+  "version": "1.0.0",
+  "description": "a node server for handling the dmbc-multi-user-editor clients",
+  "homepage": "https://github.com/zagrev/dmbc-editor-server#readme",
+  "bugs": {
+    "url": "https://github.com/zagrev/dmbc-editor-server/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zagrev/dmbc-editor-server.git"
+  },
+  "license": "Apache-2.0",
+  "author": "Steve Betts",
+  "main": "server.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "dependencies": {
+    "@tiptap/core": "^3.32.0",
+    "@tiptap/pm": "^3.32.0",
+    "@tiptap/starter-kit": "^3.32.0",
+    "express": "^4.21.0",
+    "prosemirror-model": "^1.25.12",
+    "ws": "^8.18.0",
+    "y-prosemirror": "^1.3.7",
+    "y-websocket": "^2.0.4",
+    "yjs": "^13.6.2"
+  },
+  "allowScripts": {
+    "leveldown@5.6.0": true
+  }
+}
