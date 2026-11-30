@@ -1,2 +1,18 @@
 # dmbc-editor-server
 a node server for handling the dmbc-multi-user-editor clients
+
+A real-time collaboration backend built on [Hocuspocus](https://tiptap.dev/docs/hocuspocus) (Yjs). One document room per WordPress post; optional persistence back to WordPress via the REST API.
+
+## Running
+
+```sh
+npm install
+npm start            # listens on port 1234 (override with PORT)
+```
+
+Set `WP_REST_URL`, `WP_USER`, and `WP_APP_PASSWORD` to enable saving merged content back to WordPress.
+
+## Documentation
+
+- [Architecture](docs/architecture.md) — components, hooks, configuration, scaling, roadmap
+- [Data flows](docs/data-flow.md) — connection, live editing, persistence, and reconnection sequences
