@@ -10,7 +10,7 @@ npm install
 npm start            # listens on port 1234 (override with PORT)
 ```
 
-Set `WP_REST_URL`, `WP_USER`, and `WP_APP_PASSWORD` to enable saving merged content back to WordPress.
+Copy `example.env` to `.env` to configure the VS Code launch configurations. `.env` is ignored by Git. The `npm start` command reads environment variables from the shell; set `PORT` to override the default port, and set `WP_REST_URL`, `WP_USER`, and `WP_APP_PASSWORD` to enable saving merged content back to WordPress.
 
 ## Documentation
 

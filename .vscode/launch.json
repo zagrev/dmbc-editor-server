@@ -13,6 +13,7 @@
             ],
             "runtimeExecutable": "npm",
             "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.env",
             "console": "integratedTerminal",
             "skipFiles": [
                 "<node_internals>/**"
@@ -24,6 +25,7 @@
             "request": "launch",
             "name": "Launch Program",
             "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.env",
             "console": "integratedTerminal",
             "skipFiles": [
                 "<node_internals>/**"
