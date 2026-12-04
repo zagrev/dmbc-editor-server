@@ -1,206 +1,115 @@
-# dmbc-editor-server — Basic Data Flows
+# dmbc-editor-server - Data flows
 
-**Last updated:** 2026-11-30
+**Last updated:** 2026-12-03
 
-Step-by-step message flows through the server. See
-[architecture.md](./architecture.md) for the component overview.
+See [architecture.md](./architecture.md) for configuration, endpoint contracts
+and limits. Clients use Gutenberg's existing Y.Doc, not a separate Tiptap
+document.
 
-Actors used below:
-
-- **Client** — the plugin's editor bundle: Tiptap v3 + Yjs +
-  `@hocuspocus/provider`, running in a wp-admin edit screen.
-- **Server** — this repo: Node + `@hocuspocus/server`, one document room per
-  post ID.
-- **WordPress** — issues the session token to the page, and optionally
-  receives persisted content via REST.
-
-## 1. Page load and connection
+## 1. Authentication and initial recovery
 
 ```mermaid
 sequenceDiagram
-    participant U as User's browser
-    participant WP as WordPress (wp-admin)
-    participant C as Editor client (Tiptap+Yjs)
-    participant S as dmbc-editor-server
-
-    U->>WP: Open post editor (post.php?post=175)
-    WP-->>U: Editor page + wpEditorConfig<br/>{postId, userToken, userName, userColor}
-    U->>C: editor-bundle.min.js boots
-    C->>C: new Y.Doc(), getXmlFragment('default')
-    C->>S: WebSocket connect ws://server:1234
-    C->>S: Auth message (token, documentName="175")
-    S->>S: onAuthenticate — token present? ✔
-    S->>S: onLoadDocument — create/load Y.Doc for "175"
-    S-->>C: authenticated + initial sync (full doc state)
-    S->>S: connected (log)
-    C->>C: provider 'synced' fires
+    participant C as Gutenberg client
+    participant WP as WordPress plugin
+    participant S as Hocuspocus server
+    participant DB as InnoDB WAL tables
+    C->>WP: GET /auth?objectType=postType/post&objectId=175
+    WP->>WP: Check logged-in user's edit_post permission
+    WP-->>C: Short-lived per-post HS256 JWT
+    C->>S: WebSocket auth message (JWT, room 175)
+    S->>S: Verify signature, issuer, audience, expiry, actor and room
+    S->>WP: GET /documents/175 (service Application Password)
+    WP->>DB: Lock snapshot row; read checkpoint and bounded log tail
+    DB-->>WP: Checkpoint, entries, frozen head
+    WP-->>S: Base64 binary state and ordered updates
+    loop Until recovered through frozen head
+        S->>WP: GET /documents/175?after=N&through=H
+        WP-->>S: Next bounded page
+    end
+    S->>S: Apply checkpoint and consecutive tail to master and validation replica
+    S-->>C: Native Hocuspocus/Yjs initial synchronization
 ```
 
-Log lines produced:
+An empty room starts at sequence zero. Existing post initialization is managed
+by Gutenberg; the server does not read rendered HTML or infer a Tiptap schema.
+Missing/invalid auth or failed recovery rejects the connection. Corrupt or
+missing history never silently becomes an empty document.
 
-```
-authenticate   doc=175 | socket=86db28fd | token=present
-load-document  doc=175 | socket=86db28fd
-connected      doc=175 | socket=86db28fd | connections=1
-```
-
-**Auth failure path:** if the token is missing/empty, `onAuthenticate` throws,
-the server replies `permission-denied`, and the client's
-`authenticationFailed` handler shows the error in the status bar. No document
-is loaded.
-
-## 2. Initial content seeding (empty room)
-
-The first client into an *empty* room injects the existing WordPress content:
-
-```mermaid
-sequenceDiagram
-    participant C as First client
-    participant S as Server
-
-    S-->>C: initial sync (empty document)
-    C->>C: 'synced' fires, fragment.length === 0?
-    C->>C: read #dmbc-editor-initial-content (rendered by PHP)
-    C->>C: editor.commands.setContent(html)
-    C->>S: resulting Yjs update(s)
-    S->>S: onChange seq=1 … (content now populated)
-```
-
-Later joiners receive the already-populated document during initial sync and
-skip seeding (`fragment.length > 0`).
-
-> Race note: if two clients join an empty room near-simultaneously, both may
-> seed. Moving seeding server-side into `onLoadDocument` is on the roadmap
-> (architecture §6.4).
-
-## 3. Live editing — the core loop
-
-What happens on every keystroke/edit:
+## 2. Live update: append before apply and acknowledgement
 
 ```mermaid
 sequenceDiagram
     participant A as Client A
     participant S as Server
+    participant WP as WordPress storage API
+    participant DB as InnoDB
     participant B as Client B
-
-    A->>A: User types; Tiptap applies change to local Y.Doc
-    A->>A: UI updates immediately (no round-trip)
-    A->>S: Binary Yjs update (small delta)
-    S->>S: Apply update to authoritative Y.Doc ("175")
-    S->>S: onChange — seq++, log event
-    S-->>B: Broadcast update
-    B->>B: Y.applyUpdate — merges into local doc
-    B->>B: Tiptap re-renders; A's caret shown via awareness
-    Note over S: onStoreDocument timer (debounced) restarts
+    A->>A: Optimistically edit local Gutenberg Y.Doc
+    A->>S: SyncStep2 or incremental Yjs update
+    S->>S: Acquire per-post message lock
+    S->>S: beforeSync: check expiry/size; validate speculative replica
+    S->>WP: POST /documents/175/updates {seq,data,userId}
+    WP->>DB: START TRANSACTION; lock snapshot row FOR UPDATE
+    WP->>DB: Verify next seq; INSERT binary update with actor/time
+    WP->>DB: COMMIT
+    DB-->>WP: Durable commit
+    WP-->>S: 201 with committed seq
+    S->>S: Hocuspocus applies update to master Y.Doc
+    S-->>B: Broadcast Yjs delta (may be transport-batched)
+    S-->>A: Native SyncStatus acknowledgement
+    S->>S: afterHandleMessage releases lock
 ```
 
-Key properties:
+The lock spans the awaited storage call and native application. Another
+connection cannot assign the same sequence or checkpoint an unapplied
+candidate. Awareness/cursor messages remain ephemeral.
 
-- **Local-first:** the originating client never waits for the server; edits
-  are optimistic and conflict-free by CRDT construction.
-- **Deltas, not documents:** each message is a compact binary Yjs update
-  (tens of bytes for typical typing).
-- **Total order per document:** the server observes updates in arrival order
-  and stamps each with `seq` — the basis for the future write-ahead log.
+## 3. Checkpoint and unload
 
-Log lines produced (two edits):
+After edits settle, and during final disconnect, `onStoreDocument` acquires the
+same lock, encodes the master using `Y.encodeStateAsUpdate`, and POSTs
+`{seq,data}` to `/documents/175/snapshot`.
 
-```
-change  doc=175 | seq=1 | socket=86db28fd | origin=connection | clients=2 | updateBytes=74 | contentChars=49 | token=authed
-change  doc=175 | seq=2 | socket=91ac02e1 | origin=connection | clients=2 | updateBytes=32 | contentChars=64 | token=authed
-```
+WordPress rejects future/regressing checkpoints and conflicting retries.
+Updates are retained: the checkpoint accelerates replay, not an instruction
+to delete audit history. The last client leaving lets Hocuspocus unload the
+room; its validation replica and local sequence state are released too.
 
-### Awareness (cursors/presence)
+Checkpoint failure is explicit but cannot lose previously journaled edits.
+Hocuspocus keeps the room in memory when the store hook fails.
 
-Alongside document updates, clients exchange **awareness** state (name, color,
-caret position) through the same socket. Awareness is ephemeral: it is relayed
-to peers but never enters the Y.Doc, never triggers `onChange`, and is never
-persisted. The client renders it via `CollaborationCaret` and the
-active-users status bar.
+## 4. Failures and reconnect
 
-## 4. Persistence to WordPress (optional)
+- If COMMIT succeeds but the HTTP response is lost, the server retries exactly
+  the same sequence, binary bytes and user. WordPress returns 200 for the
+  already-recorded entry rather than inserting it twice.
+- A different write at that position, or a gap, returns 409. It is not
+  automatically renumbered against stale in-memory state.
+- Transport/429/5xx failures receive at most three attempts. Permanent failure
+  fences the room and closes connections before native apply/ack.
+- Fenced rooms do not checkpoint stale memory. After unload, reconnect
+  reconstructs the durable state, including any ambiguously committed entry.
+- Expired editor authorization closes the connection; the provider obtains a
+  fresh JWT on reconnect. Explicit token refresh is also verified.
+- Yjs state vectors reconcile recovered server state and locally buffered
+  edits. Sequence numbers are storage positions, not additional client
+  protocol messages.
 
-Enabled only when `WP_REST_URL`, `WP_USER`, and `WP_APP_PASSWORD` are set.
+## 5. What is not in this flow
 
-```mermaid
-sequenceDiagram
-    participant S as Server
-    participant WP as WordPress REST API
+The server does not serialize `default` XmlFragments into `post_content`.
+Gutenberg retains its normal save path. Direct WordPress/REST/WP-CLI changes
+are not yet intercepted and converted to WAL entries. No destructive
+compaction, distributed writer lease, or sequence-cursor wire protocol is
+implemented.
 
-    Note over S: Edits settle (debounce) or last client leaves
-    S->>S: onStoreDocument fires
-    S->>S: content = ydoc.getXmlFragment('default').toString()
-    S->>WP: POST {WP_REST_URL}/175<br/>Authorization: Basic (Application Password)<br/>{"content": "..."}
-    WP-->>S: 200 OK
-    S->>S: log wp:saved
-```
+## 6. Diagnostics
 
-Log lines:
+Lifecycle lines include `http:request`, `ws:request`, `connected`, `change`,
+`disconnected`, `server:started` and `server:stopped`.
 
-```
-store-document doc=175 | clients=1 | wpSave=true
-wp:saved       post=175 | bytes=1289
-```
-
-Failure modes are logged, never fatal: `wp:save-failed` (HTTP error from
-WordPress) or `wp:save-error` (network error). The in-memory document is
-unaffected; the next debounce retries naturally.
-
-> Serialization caveat: `XmlFragment.toString()` emits Tiptap-schema tags
-> (`<paragraph>`), not final WordPress HTML — see architecture §6.3.
-
-## 5. Disconnect and room teardown
-
-```mermaid
-sequenceDiagram
-    participant A as Last client
-    participant S as Server
-    participant WP as WordPress
-
-    A->>S: WebSocket close (tab closed / provider.destroy())
-    S->>S: onDisconnect — log (remainingClients=0)
-    S->>S: onStoreDocument (final flush)
-    S->>WP: POST content (if persistence enabled)
-    S->>S: Unload Y.Doc from memory
-```
-
-Log lines:
-
-```
-disconnected   doc=175 | socket=86db28fd | remainingClients=0
-store-document doc=175 | clients=0 | wpSave=true
-```
-
-While *other* clients remain, a disconnect only removes that client's
-awareness state (its caret disappears for peers); the document stays loaded.
-
-## 6. Reconnection
-
-`HocuspocusProvider` reconnects automatically with backoff:
-
-1. Client's status bar flips to "Disconnected"/"Connecting…" via the
-   provider's `status` events.
-2. During the outage, the user keeps editing — changes accumulate in the
-   local Y.Doc.
-3. On reconnect, the full handshake from Flow 1 repeats (including
-   re-authentication with the same token).
-4. The Yjs sync protocol exchanges state vectors: each side sends only the
-   updates the other is missing. Offline edits merge conflict-free; the
-   server logs them as new `change` events with fresh `seq` numbers.
-
-## 7. Event reference
-
-Every server event is one structured console line:
-`[ISO timestamp] event  key=value | key=value | …`
-
-| Event | Trigger | Key fields |
-|---|---|---|
-| `server:started` | Process start | `port`, `wpSave` |
-| `authenticate` | Client auth handshake | `doc`, `socket`, `token` |
-| `load-document` | First client opens a doc | `doc`, `socket` |
-| `connected` | Connection fully established | `doc`, `socket`, `connections` |
-| `change` | Every Yjs update applied | `doc`, `seq`, `socket`, `origin`, `clients`, `updateBytes`, `contentChars`, `token` |
-| `store-document` | Debounced settle / last disconnect | `doc`, `clients`, `wpSave` |
-| `wp:saved` / `wp:save-failed` / `wp:save-error` | WordPress persistence result | `post`, `bytes` / `status` / `error` |
-| `disconnected` | Client leaves | `doc`, `socket`, `remainingClients` |
-| `server:stopped` | Shutdown | `port` |
+WAL events include `wal:loaded`, `wal:append`, `wal:checkpoint`,
+`wal:load-failed`, `wal:fenced`, `wal:checkpoint-failed` and
+`wal:checkpoint-skipped`. Details include document/sequence, actor and byte
+counts where relevant; payloads, JWTs and Application Passwords are excluded.

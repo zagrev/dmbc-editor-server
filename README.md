@@ -1,16 +1,32 @@
 # dmbc-editor-server
 a node server for handling the dmbc-multi-user-editor clients
 
-A real-time collaboration backend built on [Hocuspocus](https://tiptap.dev/docs/hocuspocus) (Yjs). One document room per WordPress post; optional persistence back to WordPress via the REST API.
+A Gutenberg collaboration backend built on [Hocuspocus](https://tiptap.dev/docs/hocuspocus) and Yjs. Incoming document updates are committed to a WordPress-backed write-ahead log before application and acknowledgement, with checkpoint/replay recovery.
 
 ## Running
 
-```sh
+```powershell
 npm install
-npm start            # listens on port 1234 (override with PORT)
+node --env-file=.env server.js
 ```
 
-Copy `example.env` to `.env` to configure the VS Code launch configurations. `.env` is ignored by Git. The `npm start` command reads environment variables from the shell; set `PORT` to override the default port, and set `WP_REST_URL`, `WP_USER`, and `WP_APP_PASSWORD` to enable saving merged content back to WordPress.
+Configure the Git-ignored `.env` from `example.env`: set `WP_WAL_URL`,
+`WP_USER`, `WP_APP_PASSWORD`, `WP_JWT_ISSUER`, and `DMBC_EDITOR_JWT_SECRET`.
+The issuer/secret must match WordPress, and the service account must have
+`manage_options` and permission to edit each post. Install the companion
+plugin version that exposes the document storage endpoints. Its tables must
+use InnoDB with `innodb_flush_log_at_trx_commit=1`.
+
+VS Code launch configurations load `.env`; `npm start` instead uses variables
+already set in the shell. `PORT` defaults to 1234. Missing WAL configuration
+fails startup rather than running an in-memory-only relay.
+
+`WP_REST_URL` and the old Tiptap-to-WordPress content-save path are no longer
+used. Gutenberg's normal save path remains responsible for `post_content`;
+out-of-band post writes are not yet mediated by this WAL.
+
+Run `npm test` for regression checks. See the architecture guide for the
+opt-in real WebSocket/WordPress integration test and operational limitations.
 
 ## Documentation
 

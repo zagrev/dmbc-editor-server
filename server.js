@@ -1,17 +1,5 @@
 const { Server } = require('@hocuspocus/server');
-
-const port = Number(process.env.PORT) || 1234;
-
-// WordPress persistence is optional: set all three env vars to enable it.
-// e.g. WP_REST_URL=https://dmbc-test.local/wp-json/wp/v2/posts WP_USER=admin WP_APP_PASSWORD=xxxx
-const WP_REST_URL = process.env.WP_REST_URL || '';
-const WP_USER = process.env.WP_USER || '';
-const WP_APP_PASSWORD = process.env.WP_APP_PASSWORD || '';
-const wpSaveEnabled = Boolean(WP_REST_URL && WP_USER && WP_APP_PASSWORD);
-
-// Per-document monotonically increasing change counters (a lightweight
-// stand-in for the WAL sequence numbers described in docs/wal-based-sync-design.md).
-const changeSequences = new Map();
+const { WordPressWal, createWalHooks } = require('./wal');
 
 function log(event, details = {}) {
 	const timestamp = new Date().toISOString();
@@ -23,103 +11,78 @@ function shortId(socketId) {
 	return socketId ? socketId.slice(0, 8) : 'n/a';
 }
 
-// Compile Yjs data structures into HTML-ish markup and save to WordPress.
-// The Tiptap client stores its content in the 'default' XmlFragment.
-async function saveDocumentToWordPress(postId, ydoc) {
-	const content = ydoc.getXmlFragment('default').toString();
+function createServer({ port = 1234, store, secret, issuer, logger = log }) {
+	const walHooks = createWalHooks({ store, secret, issuer, log: logger });
+	return new Server({
+		...walHooks,
+		name: 'dmbc-editor-server',
+		port,
 
-	try {
-		const response = await fetch(`${WP_REST_URL}/${postId}`, {
-			method: 'POST',
-			headers: {
-				'Content-Type': 'application/json',
-				'Authorization': 'Basic ' + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString('base64'),
-			},
-			body: JSON.stringify({ content }),
-		});
+		async onRequest({ request }) {
+			logger('http:request', {
+				method: request.method,
+				path: (request.url || '/').split('?')[0],
+			});
+		},
 
-		if (response.ok) {
-			log('wp:saved', { post: postId, bytes: content.length });
-		} else {
-			log('wp:save-failed', { post: postId, status: `${response.status} ${response.statusText}` });
-		}
-	} catch (error) {
-		log('wp:save-error', { post: postId, error: error.message });
-	}
+		async onUpgrade({ request }) {
+			logger('ws:request', {
+				method: request.method,
+				path: (request.url || '/').split('?')[0],
+			});
+		},
+
+		async connected({ documentName, socketId, instance }) {
+			logger('connected', {
+				doc: documentName,
+				socket: shortId(socketId),
+				connections: instance.getConnectionsCount(),
+			});
+		},
+
+		async onChange({ documentName, socketId, clientsCount, update, context, transactionOrigin }) {
+			const origin = transactionOrigin && transactionOrigin.source ? transactionOrigin.source : 'unknown';
+			logger('change', {
+				doc: documentName,
+				socket: shortId(socketId),
+				origin,
+				clients: clientsCount,
+				updateBytes: update.byteLength,
+				user: context?.userId,
+			});
+		},
+
+		async onDisconnect({ documentName, socketId, clientsCount }) {
+			logger('disconnected', { doc: documentName, socket: shortId(socketId), remainingClients: clientsCount });
+		},
+
+		async onDestroy() {
+			logger('server:stopped', { port });
+		},
+	});
 }
 
-const server = new Server({
-	name: 'dmbc-editor-server',
-	port,
+async function main() {
+	const store = new WordPressWal({
+		url: process.env.WP_WAL_URL,
+		user: process.env.WP_USER,
+		password: process.env.WP_APP_PASSWORD,
+	});
+	const server = createServer({
+		port: Number(process.env.PORT) || 1234,
+		store,
+		secret: process.env.DMBC_EDITOR_JWT_SECRET,
+		issuer: process.env.WP_JWT_ISSUER,
+	});
+	await server.listen();
+	log('server:started', { port: server.configuration.port, wal: 'wordpress' });
+}
 
-	// Authenticate every connection. The client sends the token it received
-	// from WordPress (wpEditorConfig.userToken) via HocuspocusProvider's
-	// `token` option.
-	async onAuthenticate({ token, documentName, socketId }) {
-		log('authenticate', { doc: documentName, socket: shortId(socketId), token: token ? 'present' : 'MISSING' });
+if (require.main === module) {
+	main().catch(error => {
+		log('server:failed', { error: error.message });
+		process.exitCode = 1;
+	});
+}
 
-		if (!token) {
-			throw new Error('Authentication token is required');
-		}
-
-		// TODO: verify the token against WordPress (JWT / nonce validation)
-		// and resolve the real user. For local testing any token is accepted.
-		return {
-			token,
-		};
-	},
-
-	// Fired once a connection is fully established (after authentication).
-	async connected({ documentName, socketId, instance }) {
-		log('connected', {
-			doc: documentName,
-			socket: shortId(socketId),
-			connections: instance.getConnectionsCount(),
-		});
-	},
-
-	// Fired when a document is loaded into memory on the server.
-	async onLoadDocument({ documentName, socketId }) {
-		log('load-document', { doc: documentName, socket: shortId(socketId) });
-	},
-
-	// Fired on EVERY change to a document, as it happens.
-	async onChange({ documentName, socketId, clientsCount, update, context, transactionOrigin, document }) {
-		const seq = (changeSequences.get(documentName) || 0) + 1;
-		changeSequences.set(documentName, seq);
-
-		const origin = transactionOrigin && transactionOrigin.source ? transactionOrigin.source : 'unknown';
-
-		log('change', {
-			doc: documentName,
-			seq,
-			socket: shortId(socketId),
-			origin,
-			clients: clientsCount,
-			updateBytes: update.byteLength,
-			contentChars: document.getXmlFragment('default').toString().length,
-			token: context && context.token ? 'authed' : 'none',
-		});
-	},
-
-	// Fired (debounced) after changes settle; the right place to persist.
-	async onStoreDocument({ documentName, document, clientsCount }) {
-		log('store-document', { doc: documentName, clients: clientsCount, wpSave: wpSaveEnabled });
-
-		if (wpSaveEnabled) {
-			await saveDocumentToWordPress(documentName, document);
-		}
-	},
-
-	async onDisconnect({ documentName, socketId, clientsCount }) {
-		log('disconnected', { doc: documentName, socket: shortId(socketId), remainingClients: clientsCount });
-	},
-
-	async onDestroy() {
-		log('server:stopped', { port });
-	},
-});
-
-server.listen().then(() => {
-	log('server:started', { port, wpSave: wpSaveEnabled ? 'enabled' : 'disabled (set WP_REST_URL, WP_USER, WP_APP_PASSWORD)' });
-});
+module.exports = { createServer };
